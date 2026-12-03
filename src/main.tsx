@@ -1,0 +1,289 @@
+import React, { useMemo, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import JSZip from 'jszip';
+import { ArrowDownToLine, ArrowDown, ArrowUpRight, BookOpen, Check, ChevronDown, CircleHelp, FileText, Filter, Landmark, LoaderCircle, Search, ShieldCheck, Sparkles, X } from 'lucide-react';
+import './style.css';
+import './diagnostics.css';
+
+type RecordRow = {
+  no?: string | number; id?: string; doctitle?: string; title?: string; bookNo?: string;
+  section?: string; category?: string; publishDate?: string; publish_date?: string;
+  pageNo?: string | number; pdf_file?: string; source_url?: string; is_test?: boolean; text?: string;
+};
+type SearchScope = 'title' | 'content' | 'all';
+type GazetteDoc = RecordRow & { key: string; pdfUrl: string; date: Date | null; excerpt?: string; matchedIn: 'title' | 'content' | 'both' };
+type KeywordStat = { term: string; count: number };
+
+const REPO = 'open-law-data-thailand/soc-ratchakitcha';
+const CURRENT_YEAR = new Date().getFullYear();
+const YEAR_OPTIONS = Array.from({ length: CURRENT_YEAR - 1884 + 1 }, (_, i) => CURRENT_YEAR - i);
+const INITIAL_QUERY = 'ร่ำรวยผิดปกติ; ทรัพย์สินตกเป็นของแผ่นดิน; คำสั่งตามมติที่ประชุมใหญ่ศาลฎีกา; ในพระปรมาภิไธยพระมหากษัตริย์; ศาลฎีกาแผนกคดีอาญาของผู้ดำรงตำแหน่งทางการเมือง';
+const SCOPE_OPTIONS: { id: SearchScope; label: string }[] = [
+  { id: 'title', label: 'หัวข้อ' }, { id: 'content', label: 'เนื้อหา' }, { id: 'all', label: 'ทั้งหมด' },
+];
+
+function normalize(value: string) {
+  return value.normalize('NFKC').replace(/[๐-๙]/g, (n) => String('๐๑๒๓๔๕๖๗๘๙'.indexOf(n))).replace(/[\u200B-\u200D\uFEFF\s]/g, '').toLowerCase();
+}
+function arabicDigits(value: string) { return value.replace(/[๐-๙]/g, (digit) => String('๐๑๒๓๔๕๖๗๘๙'.indexOf(digit))); }
+function formatYear(year: number) { return String(year); }
+function getDate(value?: string) {
+  if (!value) return null;
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+function dateLabel(value?: string) {
+  const d = getDate(value);
+  if (!d) return value ? arabicDigits(value) : 'ไม่ระบุวันที่';
+  return new Intl.DateTimeFormat('th-TH-u-ca-buddhist-nu-latn', { day: 'numeric', month: 'short', year: 'numeric' }).format(d);
+}
+function rowToDoc(row: RecordRow, meta?: RecordRow, matchedIn: GazetteDoc['matchedIn'] = 'title', excerpt?: string): GazetteDoc {
+  const merged = { ...row, ...meta };
+  const url = /^https:\/\//i.test(merged.source_url || '') ? merged.source_url! : '';
+  return { ...merged, doctitle: arabicDigits(meta?.doctitle || row.doctitle || row.title || 'ไม่ระบุชื่อเอกสาร'), key: merged.pdf_file || merged.id || `${merged.publishDate}-${merged.no}-${merged.doctitle}`, pdfUrl: url, date: getDate(merged.publishDate || merged.publish_date), matchedIn, excerpt };
+}
+function fileLabel(path: string) { return path.split('/').pop() || path; }
+
+async function listYearFiles(year: number, folder: 'meta' | 'ocr/openlawdata-ocr'): Promise<string[]> {
+  const url = `https://huggingface.co/api/datasets/${REPO}/tree/main/${folder}/${year}?recursive=true&expand=false&limit=1000`;
+  const response = await fetch(url);
+  if (response.status === 404) return [];
+  if (!response.ok) throw new Error(`เชื่อมต่อฐานข้อมูลปี ${formatYear(year + 543)} ไม่สำเร็จ (${response.status})`);
+  const entries = await response.json() as Array<{ path?: string; type?: string }>;
+  return entries.filter((entry) => entry.type === 'file' && /\.jsonl(?:\.gz)?$/i.test(entry.path || '')).map((entry) => entry.path!).sort();
+}
+function parseTerms(query: string) { return query.split(/[;\n]+/).map((term) => normalize(term.trim())).filter(Boolean); }
+function matchesAll(text: string, terms: string[]) { return terms.every((term) => text.includes(term)); }
+function excerptFor(text: string, terms: string[]) {
+  const needle = terms[0] || '';
+  const normalized = normalize(text);
+  const foundAt = needle ? normalized.indexOf(needle) : -1;
+  if (foundAt < 0) return arabicDigits(text.replace(/\s+/g, ' ').trim().slice(0, 190));
+  // OCR can include line breaks and spacing, so use a compact excerpt if the normalized offset cannot map exactly.
+  const compact = text.replace(/\s+/g, ' ').trim();
+  const originalAt = compact.toLowerCase().indexOf(terms[0]);
+  const start = Math.max(0, originalAt >= 0 ? originalAt - 72 : foundAt - 72);
+  return arabicDigits(`${start > 0 ? '…' : ''}${compact.slice(start, start + 190)}${start + 190 < compact.length ? '…' : ''}`);
+}
+
+async function readJsonl(path: string, onRow: (row: RecordRow) => void) {
+  const response = await fetch(`https://huggingface.co/datasets/${REPO}/resolve/main/${path}`);
+  if (response.status === 404) return false;
+  if (!response.ok) throw new Error(`อ่านไฟล์ ${fileLabel(path)} ไม่สำเร็จ (${response.status})`);
+  if (!response.body) throw new Error('เบราว์เซอร์นี้ไม่รองรับการอ่านข้อมูลแบบสตรีม');
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let pending = '';
+  const parseLines = (text: string) => {
+    const lines = text.split('\n');
+    pending = lines.pop() || '';
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try { onRow(JSON.parse(line) as RecordRow); } catch { /* ignore a malformed source row */ }
+    }
+  };
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    parseLines(decoder.decode(value, { stream: true }));
+  }
+  parseLines(decoder.decode());
+  if (pending.trim()) { try { onRow(JSON.parse(pending) as RecordRow); } catch { /* ignore incomplete trailing row */ } }
+  return true;
+}
+
+async function searchYears(years: number[], terms: string[], scope: SearchScope, onProgress: (done: number, total: number, file: string, stage: string) => void) {
+  const plans = await Promise.all(years.map(async (year) => ({
+    year,
+    meta: await listYearFiles(year, 'meta'),
+    ocr: scope === 'title' ? [] : await listYearFiles(year, 'ocr/openlawdata-ocr'),
+  })));
+  const total = plans.reduce((sum, plan) => sum + plan.meta.length + plan.ocr.length, 0);
+  if (!total) throw new Error('ไม่พบไฟล์ข้อมูล metadata หรือ OCR ของปีที่เลือก');
+  const found = new Map<string, GazetteDoc>();
+  const termDocuments = new Map(terms.map((term) => [term, new Set<string>()]));
+  const countTerms = (docKey: string, text: string) => {
+    for (const term of terms) if (text.includes(term)) termDocuments.get(term)?.add(docKey);
+  };
+  let done = 0;
+
+  for (const plan of plans) {
+    const metadata = new Map<string, RecordRow>();
+    for (const path of plan.meta) {
+      onProgress(done, total, fileLabel(path), 'กำลังค้นชื่อเอกสาร');
+      await readJsonl(path, (row) => {
+        if (row.is_test) return;
+        if (row.pdf_file) metadata.set(row.pdf_file, row);
+        const title = normalize(row.doctitle || '');
+        const docKey = row.pdf_file || row.id || `${plan.year}-${row.no || row.doctitle || ''}`;
+        if (scope !== 'content') countTerms(docKey, title);
+        if (scope !== 'content' && matchesAll(title, terms)) {
+          const doc = rowToDoc(row, undefined, 'title');
+          found.set(doc.key, doc);
+        }
+      });
+      done++;
+      onProgress(done, total, fileLabel(path), 'กำลังค้นชื่อเอกสาร');
+    }
+    for (const path of plan.ocr) {
+      onProgress(done, total, fileLabel(path), 'กำลังค้นข้อความ OCR');
+      await readJsonl(path, (row) => {
+        const body = typeof row.text === 'string' ? row.text : '';
+        const meta = row.pdf_file ? metadata.get(row.pdf_file) : undefined;
+        const title = meta?.doctitle || row.doctitle || row.title || '';
+        const searchableText = scope === 'all' ? `${title}\n${body}` : body;
+        if (!body) return;
+        const normalizedText = normalize(searchableText);
+        const docKey = row.pdf_file || row.id || `${plan.year}-${row.doctitle || row.title || ''}`;
+        countTerms(docKey, normalizedText);
+        if (!matchesAll(normalizedText, terms)) return;
+        const doc = rowToDoc(row, meta, 'content', excerptFor(body, terms));
+        const prior = found.get(doc.key);
+        doc.matchedIn = prior?.matchedIn === 'title' ? 'both' : 'content';
+        found.set(doc.key, doc);
+      });
+      done++;
+      onProgress(done, total, fileLabel(path), 'กำลังค้นข้อความ OCR');
+    }
+  }
+  const results = [...found.values()];
+  results.sort((a, b) => (b.date?.getTime() || 0) - (a.date?.getTime() || 0));
+  const keywordStats = terms.map((term) => ({ term, count: termDocuments.get(term)?.size || 0 }));
+  return { results, filesScanned: done, keywordStats };
+}
+
+function App() {
+  const [years, setYears] = useState<number[]>([CURRENT_YEAR]);
+  const [yearPickerOpen, setYearPickerOpen] = useState(false);
+  const [yearFilter, setYearFilter] = useState('');
+  const [query, setQuery] = useState(INITIAL_QUERY);
+  const [scope, setScope] = useState<SearchScope>('all');
+  const [results, setResults] = useState<GazetteDoc[]>([]);
+  const [hasSearched, setHasSearched] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [progress, setProgress] = useState({ done: 0, total: 0, file: '', stage: '' });
+  const [scanned, setScanned] = useState(0);
+  const [keywordStats, setKeywordStats] = useState<KeywordStat[]>([]);
+  const [error, setError] = useState('');
+  const [zipLoading, setZipLoading] = useState(false);
+  const [zipProgress, setZipProgress] = useState({ done: 0, total: 0 });
+  const [zipError, setZipError] = useState('');
+  const [showHelp, setShowHelp] = useState(false);
+  const [sortNewest, setSortNewest] = useState(true);
+
+  const filteredYears = useMemo(() => YEAR_OPTIONS.filter((year) => String(year + 543).includes(yearFilter.trim()) || String(year).includes(yearFilter.trim())), [yearFilter]);
+  const sorted = useMemo(() => [...results].sort((a, b) => {
+    const diff = (a.date?.getTime() || 0) - (b.date?.getTime() || 0);
+    return sortNewest ? -diff : diff;
+  }), [results, sortNewest]);
+
+  const toggleYear = (year: number) => setYears((current) => current.includes(year) ? current.filter((item) => item !== year) : [...current, year].sort((a, b) => b - a));
+  const runSearch = async () => {
+    const terms = parseTerms(query);
+    if (!years.length || !terms.length) return;
+    setLoading(true); setHasSearched(true); setError(''); setResults([]); setScanned(0); setKeywordStats([]); setProgress({ done: 0, total: 0, file: '', stage: '' });
+    try {
+      const result = await searchYears(years, terms, scope, (done, total, file, stage) => setProgress({ done, total, file, stage }));
+      setResults(result.results); setScanned(result.filesScanned); setKeywordStats(result.keywordStats);
+    } catch (e) { setError(e instanceof Error ? e.message : 'เกิดข้อผิดพลาดในการค้นหา'); }
+    finally { setLoading(false); }
+  };
+
+  const downloadZip = async () => {
+    const docs = results.filter((doc) => doc.pdfUrl);
+    if (!docs.length) { setZipError('รายการที่พบไม่มีลิงก์ PDF ในข้อมูลต้นทาง'); return; }
+    setZipLoading(true); setZipError(''); setZipProgress({ done: 0, total: docs.length });
+    const zip = new JSZip();
+    const errors: string[] = [];
+    try {
+      for (let i = 0; i < docs.length; i++) {
+        const doc = docs[i];
+        try {
+          const response = await fetch(doc.pdfUrl, { mode: 'cors' });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const blob = await response.blob();
+          const safeName = (doc.pdf_file || `${doc.id || doc.no || i + 1}.pdf`).replace(/[\\/:*?"<>|]/g, '_');
+          zip.file(safeName.toLowerCase().endsWith('.pdf') ? safeName : `${safeName}.pdf`, blob);
+        } catch { errors.push(`${doc.pdf_file || doc.id || `document-${i + 1}`}: ดาวน์โหลดไม่สำเร็จ (อาจถูก CORS บล็อก) — ${doc.pdfUrl}`); }
+        setZipProgress({ done: i + 1, total: docs.length });
+      }
+      if (errors.length) zip.file('ดาวน์โหลดไม่สำเร็จ.txt', `รายการที่ดาวน์โหลดไม่สำเร็จ (${errors.length} รายการ)\n` + errors.join('\n'));
+      if (Object.keys(zip.files).length) {
+        const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 5 } });
+        const href = URL.createObjectURL(blob);
+        const a = document.createElement('a'); a.href = href; a.download = `ราชกิจจา-ร่ำรวยผิดปกติ-${years.map((year) => year + 543).join('_')}.zip`; a.click();
+        window.setTimeout(() => URL.revokeObjectURL(href), 30000);
+      }
+      if (errors.length) setZipError(`ดาวน์โหลด PDF สำเร็จ ${docs.length - errors.length}/${docs.length} ไฟล์ และบันทึกรายการที่ไม่สำเร็จไว้ใน ZIP`);
+    } catch { setZipError('สร้าง ZIP ไม่สำเร็จ กรุณาลองใหม่อีกครั้ง'); }
+    finally { setZipLoading(false); }
+  };
+
+  return <main className="app-shell">
+    <header className="topbar">
+      <a href="#top" className="brand" aria-label="ราชกิจจานุเบกษา หน้าหลัก"><div className="brand-seal"><Landmark size={18} strokeWidth={1.8} /></div><span className="brand-copy"><strong>ราชกิจจานุเบกษา</strong><small>LEGAL DOCUMENT EXPLORER</small></span></a>
+      <div className="top-actions"><div className="data-live"><span className="live-dot" /> เชื่อมต่อฐานข้อมูล</div><button className="help-btn" onClick={() => setShowHelp(true)}><CircleHelp size={16} /> วิธีใช้งาน</button></div>
+    </header>
+
+    <section className="hero" id="top">
+      <div className="hero-noise" /><div className="hero-content">
+        <div className="eyebrow"><span className="eyebrow-line" /> ค้นคว้าข้อมูลกฎหมายไทย <span className="eyebrow-en">/ THAILAND LEGAL RESEARCH</span></div>
+        <h1>ค้นเอกสาร<br /><span>ราชกิจจานุเบกษา</span></h1>
+        <p className="hero-description">ค้นชื่อเรื่องและเนื้อหา OCR ของเอกสารที่เกี่ยวข้องกับการให้ทรัพย์สินตกเป็นของแผ่นดิน<br className="desktop-break" /> จากกรณีร่ำรวยผิดปกติ เลือกปีและคำค้นได้ตามต้องการ</p>
+        <div className="hero-foot"><div className="source-mark"><span className="source-icon"><BookOpen size={15} /></span><span>OPEN LAW DATA THAILAND</span></div><span className="hero-separator" /><span className="source-description">ฐานข้อมูลราชกิจจานุเบกษา · เอกสารสาธารณะ</span></div>
+      </div>
+      <div className="hero-index"><span>เอกสารสาธารณะ</span><strong>1884 — {formatYear(CURRENT_YEAR + 543)}</strong><small>PUBLIC RECORDS</small></div>
+    </section>
+
+    <section className="search-section">
+      <div className="section-kicker"><span>01</span> กำหนดเงื่อนไขการค้นหา</div>
+      <div className="search-card">
+        <div className="search-topline"><div><h2>ค้นหาในเอกสาร</h2><p>เลือกหลายปี พิมพ์คำค้น และกำหนดขอบเขตการค้นหาได้</p></div><span className="meta-badge"><ShieldCheck size={14} /> metadata + OCR</span></div>
+        <div className="filter-row">
+          <div className="year-control"><span className="field-label">ปี พ.ศ. <span className="field-hint">เลือกได้หลายปี</span></span>
+            <div className="year-picker-wrap">
+              <button type="button" className={`year-trigger ${yearPickerOpen ? 'opened' : ''}`} onClick={() => setYearPickerOpen(!yearPickerOpen)} aria-expanded={yearPickerOpen}>
+                <span className="selected-year-chips">{years.length ? <>{years.slice(0, 3).map((year) => <span className="selected-year" key={year}>{formatYear(year + 543)}</span>)}{years.length > 3 && <span className="more-years">+{formatYear(years.length - 3)}</span>}</> : <span className="year-placeholder">เลือกปี พ.ศ.</span>}</span><ChevronDown size={16} />
+              </button>
+              {yearPickerOpen && <div className="year-menu"><div className="year-menu-top"><strong>เลือกปีที่ต้องการ</strong><button type="button" onClick={() => setYears([])}>ล้างทั้งหมด</button></div><div className="year-filter-wrap"><Search size={14} /><input value={yearFilter} onChange={(e) => setYearFilter(e.target.value)} placeholder="ค้นหาปี พ.ศ." aria-label="ค้นหาปี พ.ศ." /></div><div className="year-options">{filteredYears.map((year) => <label key={year} className="year-option"><input type="checkbox" checked={years.includes(year)} onChange={() => toggleYear(year)} /><span className="year-checkbox"><Check size={11} /></span><span>{formatYear(year + 543)}</span></label>)}</div><div className="year-menu-bottom"><span>เลือกแล้ว {formatYear(years.length)} ปี</span><button type="button" onClick={() => setYearPickerOpen(false)}>เสร็จสิ้น</button></div></div>}
+            </div>
+          </div>
+          <div className="topic-control"><label className="field-label" htmlFor="query-input">หัวข้อ / คำค้น</label><textarea id="query-input" className="query-input" rows={3} value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) runSearch(); }} placeholder="พิมพ์คำค้น และใช้ ; คั่นคำสำคัญ" />
+            <div className="scope-row"><span className="scope-label">ค้นจาก</span><div className="scope-options" role="group" aria-label="ขอบเขตการค้นหา">{SCOPE_OPTIONS.map((item) => <button type="button" key={item.id} className={`scope-option ${scope === item.id ? 'selected' : ''}`} onClick={() => setScope(item.id)} aria-pressed={scope === item.id}>{item.label}</button>)}</div></div>
+          </div>
+          <button className="search-submit" disabled={loading || termsMissing(query, years)} onClick={runSearch}>{loading ? <LoaderCircle className="spin" size={17} /> : <Search size={17} />}<span>{loading ? 'กำลังค้นหา' : 'ค้นหาเอกสาร'}</span><ArrowUpRight size={15} className="submit-arrow" /></button>
+        </div>
+        <div className="search-note"><Sparkles size={13} /> ใช้ <b>;</b> คั่นหลายคำค้น ระบบค้นหาเมื่อพบคำค้นครบทุกคำ · ค้นได้ทั้งชื่อเรื่องและข้อความ OCR</div>
+      </div>
+    </section>
+
+    <section className="results-section">
+      <div className="results-heading"><div><div className="section-kicker"><span>02</span> ผลการค้นหา</div><div className="result-title-row"><h2>{hasSearched ? 'เอกสารที่เกี่ยวข้อง' : 'เริ่มค้นหาเอกสาร'}</h2>{hasSearched && !loading && !error && <span className="count-pill">{results.length.toLocaleString('th-TH-u-nu-latn')} รายการ</span>}</div></div>
+        {hasSearched && results.length > 1 && <button className="sort-btn" onClick={() => setSortNewest(!sortNewest)}><ArrowDown size={14} className={sortNewest ? '' : 'sort-reverse'} /> {sortNewest ? 'ใหม่ไปเก่า' : 'เก่าไปใหม่'}</button>}
+      </div>
+      {loading && <div className="loading-panel"><div className="loading-head"><span className="loading-orbit"><LoaderCircle size={21} /></span><div><strong>{progress.stage || 'กำลังเตรียมค้นหา'}</strong><span>ค้น {years.length} ปี · อ่านข้อมูลรายเดือนจาก Hugging Face</span></div><span className="progress-count">{progress.done}/{progress.total || '—'}</span></div><div className="progress-track"><span style={{ width: progress.total ? `${(progress.done / progress.total) * 100}%` : '2%' }} /></div><div className="loading-foot"><span>{progress.file || 'กำลังเตรียมข้อมูล…'}</span><span>อาจใช้เวลาสักครู่เมื่อค้นเนื้อหา OCR</span></div></div>}
+      {error && <div className="state-panel error-panel"><div className="state-icon"><X size={18} /></div><div><strong>ไม่สามารถค้นหาข้อมูลได้</strong><p>{error}</p><button className="text-action" onClick={runSearch}>ลองอีกครั้ง <ArrowUpRight size={14} /></button></div></div>}
+      {!loading && !error && hasSearched && results.length === 0 && <div className="state-panel empty-panel"><div className="state-icon"><Search size={18} /></div><div className="empty-copy"><strong>ไม่พบเอกสารที่มีคำค้นครบทุกวลีในปี {years.map((item) => formatYear(item + 543)).join(' / ')}</strong><p>คำค้นทุกวลีต้องอยู่ในเอกสารฉบับเดียว · จำนวนเอกสารที่พบแยกตามแต่ละวลี:</p>{keywordStats.length > 0 && <div className="keyword-stat-list">{keywordStats.map((stat) => <span className={`keyword-stat ${stat.count === 0 ? 'zero' : ''}`} key={stat.term}><span>{stat.term}</span><b>{stat.count}</b></span>)}</div>}<button className="text-action" onClick={() => { setYearPickerOpen(true); window.scrollTo({ top: 0, behavior: 'smooth' }); }}>เพิ่มปีค้นหา <ArrowUpRight size={14} /></button></div></div>}
+      {!hasSearched && <div className="welcome-panel"><div className="welcome-icon"><Filter size={18} /></div><div><strong>เลือกปีและคำค้น เพื่อเริ่มค้น</strong><p>ค้นได้จากชื่อเอกสาร เนื้อหา OCR หรือค้นทั้งสองส่วน</p></div><div className="welcome-right">พ.ศ. {formatYear(2427)} เป็นต้นไป</div></div>}
+      {hasSearched && !loading && !error && results.length > 0 && <>
+        <div className="results-summary"><span>ค้นข้อมูลแล้ว {formatYear(scanned)} ไฟล์รายเดือน · {years.map((year) => formatYear(year + 543)).join(' / ')}</span><span className="summary-date">เรียงตามวันประกาศ</span></div>
+        <div className="doc-list">{sorted.map((doc, index) => <article className="doc-card" key={`${doc.key}-${index}`}>
+          <div className="doc-type"><FileText size={17} strokeWidth={1.6} /><span>เอกสาร</span></div>
+          <div className="doc-main"><div className="doc-overline"><span>ราชกิจจานุเบกษา</span><i />{doc.category ? <span>หมวด {doc.category}</span> : <span>{doc.matchedIn === 'both' ? 'ตรงทั้งชื่อและเนื้อหา' : doc.matchedIn === 'content' ? 'พบในเนื้อหา OCR' : 'พบในชื่อเอกสาร'}</span>}</div><h3>{doc.doctitle || 'ไม่ระบุชื่อเอกสาร'}</h3>
+            {doc.excerpt && <p className="doc-excerpt">{doc.excerpt}</p>}
+            <div className="doc-meta"><span><span className="meta-label">วันที่</span>{dateLabel(doc.publishDate || doc.publish_date)}</span>{doc.bookNo && <span><span className="meta-label">เล่ม</span>{arabicDigits(String(doc.bookNo))}</span>}{doc.section && <span><span className="meta-label">ตอน</span>{arabicDigits(String(doc.section))}</span>}{doc.pageNo && <span><span className="meta-label">หน้า</span>{arabicDigits(String(doc.pageNo))}</span>}</div></div>
+          <div className="doc-actions">{doc.pdfUrl ? <a href={doc.pdfUrl} target="_blank" rel="noreferrer" className="pdf-link" title="เปิด PDF ต้นฉบับ"><span className="pdf-icon">PDF</span><span>เปิดเอกสาร</span><ArrowUpRight size={13} /></a> : <span className="no-pdf">ไม่มีลิงก์ PDF</span>}</div>
+        </article>)}</div>
+        <div className="download-bar"><div className="download-icon"><ArrowDownToLine size={18} /></div><div className="download-copy"><strong>ดาวน์โหลดเอกสารทั้งหมด</strong><span>รวม PDF เป็น ZIP · การดึงไฟล์ขึ้นกับ CORS ของเว็บไซต์ต้นทาง</span></div><button className="download-btn" onClick={downloadZip} disabled={zipLoading || !results.some((doc) => doc.pdfUrl)}>{zipLoading ? <><LoaderCircle className="spin" size={15} /> กำลังดาวน์โหลด {zipProgress.done}/{zipProgress.total}</> : <><ArrowDownToLine size={15} /> ดาวน์โหลด ZIP <span className="zip-count">{results.filter((doc) => doc.pdfUrl).length} PDF</span></>}</button></div>
+        {zipError && <div className="zip-note"><CircleHelp size={14} /> {zipError}</div>}
+        <div className="legal-note"><ShieldCheck size={15} /><span>ผลการค้นหาใช้เพื่อการค้นคว้าเบื้องต้น โปรดตรวจสอบเอกสารฉบับทางการก่อนนำไปอ้างอิงทางกฎหมาย</span></div>
+      </>}
+    </section>
+
+    <footer className="footer"><div className="footer-brand"><div className="brand-seal small"><Landmark size={14} /></div><span>ราชกิจจานุเบกษา <small>LEGAL DOCUMENT EXPLORER</small></span></div><span>แหล่งข้อมูล <a href={`https://huggingface.co/datasets/${REPO}`} target="_blank" rel="noreferrer">Open Law Data Thailand <ArrowUpRight size={11} /></a></span><span className="footer-right">ข้อมูลเพื่อการค้นคว้า · ไม่ใช่คำปรึกษาทางกฎหมาย</span></footer>
+    {showHelp && <div className="modal-backdrop" onClick={() => setShowHelp(false)}><section className="help-modal" onClick={(e) => e.stopPropagation()}><button className="modal-close" onClick={() => setShowHelp(false)} aria-label="ปิด"><X size={17} /></button><div className="modal-kicker">คู่มือการค้นหา</div><h2>ค้นเอกสารอย่างไร</h2><ol><li><strong>เลือกปี พ.ศ.</strong><span>เลือกได้หลายปี ระบบอ่าน metadata และ OCR เฉพาะปีที่เลือก</span></li><li><strong>พิมพ์คำค้น</strong><span>แก้ไขหรือลบคำค้นได้ ใช้เครื่องหมาย ; คั่นคำค้นหลายชุด ระบบจะแสดงเอกสารที่มีคำค้นครบทั้งหมด</span></li><li><strong>เลือกขอบเขต</strong><span>หัวข้อค้นชื่อเรื่อง เนื้อหาค้นข้อความ OCR และทั้งหมดค้นทั้งชื่อเรื่องกับเนื้อหา</span></li><li><strong>เปิดหรือดาวน์โหลด PDF</strong><span>เปิดต้นฉบับผ่านลิงก์ที่ฐานข้อมูลระบุ หรือรวมไฟล์ PDF ที่พบเป็น ZIP</span></li></ol><div className="modal-warning"><ShieldCheck size={15} /><span>OCR อาจคลาดเคลื่อน และการรวม ZIP อาจถูก CORS ของเว็บต้นทางบล็อก โปรดตรวจสอบเอกสารฉบับทางการก่อนอ้างอิง</span></div><a className="dataset-link" href={`https://huggingface.co/datasets/${REPO}`} target="_blank" rel="noreferrer">ดูรายละเอียดชุดข้อมูล <ArrowUpRight size={14} /></a></section></div>}
+  </main>;
+}
+
+function termsMissing(query: string, years: number[]) { return !parseTerms(query).length || years.length === 0; }
+createRoot(document.getElementById('root')!).render(<React.StrictMode><App /></React.StrictMode>);
