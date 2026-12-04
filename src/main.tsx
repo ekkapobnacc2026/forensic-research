@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import JSZip from 'jszip';
+import { BlobWriter, Reader, ZipReader, type FileEntry } from '@zip.js/zip.js';
 import { ArrowDownToLine, ArrowDown, ArrowUpRight, BookOpen, Check, ChevronDown, CircleHelp, Copy, FileText, Filter, Landmark, LoaderCircle, Search, ShieldCheck, Sparkles, X } from 'lucide-react';
 import './style.css';
 import './diagnostics.css';
@@ -207,6 +208,85 @@ function guessOcrPath(doc: GazetteDoc) {
   const match = date || idDate;
   return match ? `ocr/openlawdata-ocr/${match[1]}/${match[1]}-${match[2]}.jsonl` : '';
 }
+function publicationMonth(doc: GazetteDoc) {
+  const date = (doc.publishDate || doc.publish_date || doc.pdf_file || doc.id || '').match(/(18\d{2}|19\d{2}|20\d{2})-(\d{2})/);
+  return date ? `${date[1]}-${date[2]}` : '';
+}
+function pdfZipName(doc: GazetteDoc) {
+  return (doc.pdf_file || `${doc.id || doc.no || 'document'}.pdf`).replace(/[\\/:*?"<>|]/g, '_');
+}
+function pdfArchiveCandidates(doc: GazetteDoc) {
+  const names = [doc.pdf_file || '', doc.pdfUrl ? new URL(doc.pdfUrl).pathname.split('/').pop() || '' : ''];
+  return [...new Set(names.flatMap((name) => [name, decodeURIComponent(name)]).filter(Boolean).map((name) => name.toLowerCase()))];
+}
+class HubRangeReader extends Reader<undefined> {
+  private url: string;
+  constructor(url: string, size: number) { super(undefined); this.url = url; this.size = size; }
+  async readUint8Array(index: number, length: number) {
+    if (index >= this.size || length <= 0) return new Uint8Array();
+    const end = Math.min(this.size, index + length) - 1;
+    const controller = new AbortController();
+    const response = await fetch(this.url, { headers: { Range: `bytes=${index}-${end}` }, signal: controller.signal });
+    if (response.status !== 206) {
+      controller.abort();
+      throw new Error('HTTP byte-range requests are unavailable; refusing to download the full monthly archive');
+    }
+    const data = new Uint8Array(await response.arrayBuffer());
+    if (data.length !== end - index + 1) throw new Error('Incomplete HTTP byte-range response');
+    return data;
+  }
+}
+async function monthlyArchive(month: string) {
+  const year = month.slice(0, 4);
+  const response = await fetch(`https://huggingface.co/api/datasets/${REPO}/tree/main/zip/${year}?recursive=true&expand=false&limit=1000`);
+  if (!response.ok) throw new Error(`Archive list unavailable (${response.status})`);
+  const files = await response.json() as DatasetFile[];
+  const file = files.find((item) => item.path.split('/').pop() === `${month}.zip`);
+  return file && file.size > 0 ? { ...file, url: `https://huggingface.co/datasets/${REPO}/resolve/main/${file.path}` } : undefined;
+}
+async function recoverPdfsFromMonthlyArchives(docs: GazetteDoc[], zip: JSZip, onMonth: (done: number, total: number, month: string) => void) {
+  const groups = new Map<string, GazetteDoc[]>();
+  for (const doc of docs) {
+    const month = publicationMonth(doc);
+    if (!month) continue;
+    groups.set(month, [...(groups.get(month) || []), doc]);
+  }
+  const restored = new Set<string>();
+  const archiveLookups = new Map<string, ReturnType<typeof monthlyArchive>>();
+  let completed = 0;
+  for (const [month, monthlyDocs] of groups) {
+    onMonth(completed, groups.size, month);
+    let reader: ZipReader<unknown> | undefined;
+    try {
+      if (!archiveLookups.has(month)) archiveLookups.set(month, monthlyArchive(month));
+      const archive = await archiveLookups.get(month);
+      if (!archive) throw new Error(`No archive found for ${month}`);
+      reader = new ZipReader(new HubRangeReader(archive.url, archive.size));
+      const entries = await reader.getEntries();
+      const byName = new Map<string, FileEntry>();
+      for (const entry of entries) {
+        if (entry.directory) continue;
+        const baseName = entry.filename.split('/').pop()?.toLowerCase() || '';
+        if (baseName && !byName.has(baseName)) byName.set(baseName, entry as FileEntry);
+      }
+      for (const doc of monthlyDocs) {
+        const entry = pdfArchiveCandidates(doc).map((name) => byName.get(name) || [...byName.entries()].find(([path]) => path.endsWith(`/${name}`))?.[1]).find(Boolean);
+        if (!entry) continue;
+        const pdf = await entry.getData(new BlobWriter('application/pdf'));
+        if (!pdf.size) continue;
+        zip.file(pdfZipName(doc), pdf);
+        restored.add(doc.key);
+      }
+    } catch {
+      // Preserve successful direct downloads and keep trying other archive months.
+    } finally {
+      if (reader) await reader.close().catch(() => undefined);
+      completed++;
+      onMonth(completed, groups.size, month);
+    }
+  }
+  return restored;
+}
 
 async function searchYears(years: number[], terms: QueryGroup[], scope: SearchScope, onProgress: (done: number, total: number, file: string, stage: string) => void) {
   const plans = await Promise.all(years.map(async (year) => ({
@@ -295,6 +375,7 @@ function App() {
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState('');
   const [zipLoading, setZipLoading] = useState(false);
+  const [zipMode, setZipMode] = useState<'pdf' | 'ocr' | null>(null);
   const [zipProgress, setZipProgress] = useState({ done: 0, total: 0 });
   const [zipError, setZipError] = useState('');
   const [showHelp, setShowHelp] = useState(false);
@@ -359,9 +440,9 @@ function App() {
   const downloadZip = async () => {
     const docs = results.filter((doc) => doc.pdfUrl);
     if (!docs.length) { setZipError('รายการที่พบไม่มีลิงก์ PDF ในข้อมูลต้นทาง'); return; }
-    setZipLoading(true); setZipError(''); setZipProgress({ done: 0, total: docs.length });
+    setZipLoading(true); setZipMode('pdf'); setZipError(''); setZipProgress({ done: 0, total: docs.length });
     const zip = new JSZip();
-    const errors: string[] = [];
+    const failedDirect: GazetteDoc[] = [];
     try {
       for (let i = 0; i < docs.length; i++) {
         const doc = docs[i];
@@ -369,21 +450,80 @@ function App() {
           const response = await fetch(doc.pdfUrl, { mode: 'cors' });
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
           const blob = await response.blob();
-          const safeName = (doc.pdf_file || `${doc.id || doc.no || i + 1}.pdf`).replace(/[\\/:*?"<>|]/g, '_');
-          zip.file(safeName.toLowerCase().endsWith('.pdf') ? safeName : `${safeName}.pdf`, blob);
-        } catch { errors.push(`${doc.pdf_file || doc.id || `document-${i + 1}`}: ดาวน์โหลดไม่สำเร็จ (อาจถูก CORS บล็อก) — ${doc.pdfUrl}`); }
-        setZipProgress({ done: i + 1, total: docs.length });
+          if (blob.type && !blob.type.includes('pdf') && !blob.type.includes('octet-stream')) throw new Error('Not a PDF');
+          zip.file(pdfZipName(doc), blob);
+        } catch { failedDirect.push(doc); }
+        setZipProgress({ done: i + 1, total: docs.length + 1 });
       }
+      let recovered = new Set<string>();
+      if (failedDirect.length) {
+        const monthCount = new Set(failedDirect.map(publicationMonth).filter(Boolean)).size;
+        setZipProgress({ done: docs.length, total: docs.length + Math.max(1, monthCount) });
+        recovered = await recoverPdfsFromMonthlyArchives(failedDirect, zip, (done, total, month) => {
+          setZipProgress({ done: docs.length + done, total: docs.length + total });
+          setZipError(`บางไฟล์ติด CORS กำลังค้นสำเนา PDF ในคลังรายเดือน ${month}`);
+        });
+      }
+      const errors = failedDirect.filter((doc) => !recovered.has(doc.key)).map((doc) => `${doc.pdf_file || doc.id || doc.no || 'unknown'}: ไม่มี PDF ให้ดึงจากต้นทางหรือคลังรายเดือน — ${doc.pdfUrl}`);
       if (errors.length) zip.file('ดาวน์โหลดไม่สำเร็จ.txt', `รายการที่ดาวน์โหลดไม่สำเร็จ (${errors.length} รายการ)\n` + errors.join('\n'));
       if (Object.keys(zip.files).length) {
-        const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 5 } });
+        const blob = await zip.generateAsync({ type: 'blob' }, (meta) => setZipProgress({ done: docs.length + (failedDirect.length ? 1 : 0), total: docs.length + 1 }));
         const href = URL.createObjectURL(blob);
         const a = document.createElement('a'); a.href = href; a.download = `ราชกิจจา-ร่ำรวยผิดปกติ-${years.map((year) => year + 543).join('_')}.zip`; a.click();
         window.setTimeout(() => URL.revokeObjectURL(href), 30000);
       }
-      if (errors.length) setZipError(`ดาวน์โหลด PDF สำเร็จ ${docs.length - errors.length}/${docs.length} ไฟล์ และบันทึกรายการที่ไม่สำเร็จไว้ใน ZIP`);
-    } catch { setZipError('สร้าง ZIP ไม่สำเร็จ กรุณาลองใหม่อีกครั้ง'); }
-    finally { setZipLoading(false); }
+      setZipError(errors.length ? `สำเร็จ ${docs.length - errors.length}/${docs.length} PDF · ${errors.length} รายการยังดาวน์โหลดไม่ได้ (บันทึกรายชื่อไว้ใน ZIP)` : 'ดาวน์โหลด PDF ครบแล้ว รวมไฟล์ที่ดึงจากคลังรายเดือนให้โดยอัตโนมัติ');
+    } catch (e) { setZipError(`สร้าง ZIP ไม่สำเร็จ: ${e instanceof Error ? e.message : 'กรุณาลองใหม่อีกครั้ง'}`); }
+    finally { setZipLoading(false); setZipMode(null); }
+  };
+
+  const downloadOcrZip = async () => {
+    const groups = new Map<string, GazetteDoc[]>();
+    for (const doc of results) {
+      const path = guessOcrPath(doc);
+      if (path) groups.set(path, [...(groups.get(path) || []), doc]);
+    }
+    if (!groups.size) { setZipError('ไม่พบเอกสารที่มีเส้นทาง OCR สำหรับดาวน์โหลด'); return; }
+    setZipLoading(true); setZipMode('ocr'); setZipError(''); setZipProgress({ done: 0, total: groups.size });
+    const zip = new JSZip();
+    const missing: string[] = [];
+    try {
+      let completed = 0;
+      for (const [path, docs] of groups) {
+        const pending = new Map<string, GazetteDoc>();
+        for (const doc of docs) {
+          if (doc.pdf_file) pending.set(doc.pdf_file, doc);
+          if (doc.id) pending.set(doc.id, doc);
+          if (doc.doc_id) pending.set(doc.doc_id, doc);
+          if (!doc.pdf_file && !doc.id && !doc.doc_id) missing.push(doc.doctitle || 'unknown');
+        }
+        try {
+          if (pending.size) await readJsonl(path, (row) => {
+            const key = row.pdf_file || row.doc_id || row.id || '';
+            const doc = pending.get(key);
+            if (doc && typeof row.text === 'string') {
+              const name = `${pdfZipName(doc).replace(/\.pdf$/i, '')}.txt`;
+              zip.file(`OCR/${name}`, `Title: ${doc.doctitle || ''}\nPublish date: ${doc.publishDate || doc.publish_date || ''}\nPDF: ${doc.pdf_file || ''}\n\n${arabicDigits(row.text)}`);
+              for (const [pendingKey, pendingDoc] of pending) if (pendingDoc.key === doc.key) pending.delete(pendingKey);
+            }
+            return pending.size === 0;
+          });
+        } catch { /* Continue exporting other months if one OCR file is unavailable. */ }
+        for (const doc of docs) {
+          const keys = [doc.pdf_file, doc.id, doc.doc_id].filter((key): key is string => Boolean(key));
+          if (keys.length && keys.every((key) => pending.has(key))) missing.push(doc.pdf_file || doc.id || 'unknown');
+        }
+        completed++;
+        setZipProgress({ done: completed, total: groups.size });
+      }
+      zip.file('README.txt', `OCR files downloaded: ${Object.keys(zip.files).length}\nEach OCR/TXT file contains the complete text and document metadata.\n`);
+      const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 4 } });
+      const href = URL.createObjectURL(blob);
+      const a = document.createElement('a'); a.href = href; a.download = `ราชกิจจา-OCR-${years.map((year) => year + 543).join('_')}.zip`; a.click();
+      window.setTimeout(() => URL.revokeObjectURL(href), 30000);
+      setZipError(missing.length ? `สร้าง OCR ZIP แล้ว · ไม่พบ OCR ของ ${missing.length} เอกสาร` : `สร้าง OCR ZIP สำเร็จ ${Object.keys(zip.files).length - 1} เอกสาร`);
+    } catch (e) { setZipError(`สร้าง OCR ZIP ไม่สำเร็จ: ${e instanceof Error ? e.message : 'กรุณาลองใหม่อีกครั้ง'}`); }
+    finally { setZipLoading(false); setZipMode(null); }
   };
 
   return <main className="app-shell">
@@ -444,7 +584,7 @@ function App() {
             <div className="doc-meta"><span><span className="meta-label">วันที่</span>{dateLabel(doc.publishDate || doc.publish_date)}</span>{doc.bookNo && <span><span className="meta-label">เล่ม</span>{arabicDigits(String(doc.bookNo))}</span>}{doc.section && <span><span className="meta-label">ตอน</span>{arabicDigits(String(doc.section))}</span>}{doc.pageNo && <span><span className="meta-label">หน้า</span>{arabicDigits(String(doc.pageNo))}</span>}</div></div>
           <div className="doc-actions"><button className="ocr-link" onClick={() => readOcrDocument(doc)} title="อ่านและคัดลอกข้อความ OCR"><FileText size={14} /><span>อ่าน OCR</span></button>{doc.pdfUrl ? <a href={doc.pdfUrl} target="_blank" rel="noreferrer" className="pdf-link" title="เปิด PDF ต้นฉบับ"><span className="pdf-icon">PDF</span><span>เอกสารต้นทาง</span><ArrowUpRight size={13} /></a> : <span className="no-pdf">ไม่มีลิงก์ PDF</span>}</div>
         </article>)}</div>
-        <div className="download-bar"><div className="download-icon"><ArrowDownToLine size={18} /></div><div className="download-copy"><strong>ดาวน์โหลดเอกสารทั้งหมด</strong><span>รวม PDF เป็น ZIP · การดึงไฟล์ขึ้นกับ CORS ของเว็บไซต์ต้นทาง</span></div><button className="download-btn" onClick={downloadZip} disabled={zipLoading || !results.some((doc) => doc.pdfUrl)}>{zipLoading ? <><LoaderCircle className="spin" size={15} /> กำลังดาวน์โหลด {zipProgress.done}/{zipProgress.total}</> : <><ArrowDownToLine size={15} /> ดาวน์โหลด ZIP <span className="zip-count">{results.filter((doc) => doc.pdfUrl).length} PDF</span></>}</button></div>
+        <div className="download-bar"><div className="download-icon"><ArrowDownToLine size={18} /></div><div className="download-copy"><strong>ดาวน์โหลดเอกสารทั้งหมด</strong><span>ดาวน์โหลด PDF ต้นฉบับ · หากติด CORS จะค้นสำเนา PDF ในคลังรายเดือนให้อัตโนมัติ</span></div><div className="download-actions"><button className="download-btn" onClick={downloadZip} disabled={zipLoading || !results.some((doc) => doc.pdfUrl)}>{zipLoading && zipMode === 'pdf' ? <><LoaderCircle className="spin" size={15} /> กำลังโหลด {zipProgress.done}/{zipProgress.total}</> : <><ArrowDownToLine size={15} /> ZIP PDF <span className="zip-count">{results.filter((doc) => doc.pdfUrl).length}</span></>}</button><button className="ocr-download-btn" onClick={downloadOcrZip} disabled={zipLoading || !results.length}>{zipLoading && zipMode === 'ocr' ? <><LoaderCircle className="spin" size={15} /> กำลังอ่าน OCR {zipProgress.done}/{zipProgress.total}</> : <><FileText size={15} /> ZIP OCR <span className="zip-count">{results.length}</span></>}</button></div></div>
         {zipError && <div className="zip-note"><CircleHelp size={14} /> {zipError}</div>}
         <div className="legal-note"><ShieldCheck size={15} /><span>ผลการค้นหาใช้เพื่อการค้นคว้าเบื้องต้น โปรดตรวจสอบเอกสารฉบับทางการก่อนนำไปอ้างอิงทางกฎหมาย</span></div>
       </>}
@@ -452,7 +592,7 @@ function App() {
 
     <footer className="footer"><div className="footer-brand"><div className="brand-seal small"><Landmark size={14} /></div><span>ราชกิจจานุเบกษา <small>LEGAL DOCUMENT EXPLORER</small></span></div><span>แหล่งข้อมูล <a href={`https://huggingface.co/datasets/${REPO}`} target="_blank" rel="noreferrer">Open Law Data Thailand <ArrowUpRight size={11} /></a></span><span className="footer-right">ข้อมูลเพื่อการค้นคว้า · ไม่ใช่คำปรึกษาทางกฎหมาย</span></footer>
     {ocrDoc && <div className="modal-backdrop" onClick={() => setOcrDoc(null)}><section className="ocr-modal" onClick={(e) => e.stopPropagation()}><button className="modal-close" onClick={() => setOcrDoc(null)} aria-label="ปิด"><X size={17} /></button><div className="modal-kicker">OCR · ข้อความที่ค้นพบ</div><h2>{ocrDoc.doctitle}</h2><div className="ocr-modal-actions">{ocrDoc.pdfUrl && <a href={ocrDoc.pdfUrl} target="_blank" rel="noreferrer" className="pdf-link"><span className="pdf-icon">PDF</span> เปิดเอกสารต้นทาง <ArrowUpRight size={13} /></a>}<button className="copy-ocr-btn" onClick={copyOcr} disabled={ocrLoading || !ocrText}>{copied ? <Check size={15} /> : <Copy size={15} />}{copied ? 'คัดลอกแล้ว' : 'คัดลอก OCR ทั้งหมด'}</button></div>{ocrLoading ? <div className="ocr-loading"><LoaderCircle className="spin" size={19} /> กำลังอ่านไฟล์ OCR {fileLabel(guessOcrPath(ocrDoc))}</div> : ocrError ? <div className="ocr-error">{ocrError}</div> : <textarea className="ocr-textarea" readOnly value={ocrText} aria-label="ข้อความ OCR ทั้งหมด" />}</section></div>}
-    {showHelp && <div className="modal-backdrop" onClick={() => setShowHelp(false)}><section className="help-modal" onClick={(e) => e.stopPropagation()}><button className="modal-close" onClick={() => setShowHelp(false)} aria-label="ปิด"><X size={17} /></button><div className="modal-kicker">คู่มือการค้นหา</div><h2>ค้นเอกสารอย่างไร</h2><ol><li><strong>เลือกปี พ.ศ.</strong><span>เลือกได้หลายปี ระบบอ่าน metadata และ OCR เฉพาะปีที่เลือก</span></li><li><strong>พิมพ์คำค้น</strong><span>แก้ไขหรือลบคำค้นได้ ใช้ ; คั่นกลุ่มคำค้นที่ต้องพบครบทุกกลุ่ม และใช้ | คั่นคำทางเลือกภายในกลุ่มเดียวกัน</span></li><li><strong>ดาวน์โหลดฐานไว้ในเครื่อง</strong><span>ดาวน์โหลดปีที่เลือกครั้งแรกได้ จากนั้นระบบอ่านข้อมูลจาก IndexedDB ในเบราว์เซอร์เมื่อค้นซ้ำ และล้างข้อมูลได้ทุกเมื่อ</span></li><li><strong>เลือกขอบเขตและอ่านเอกสาร</strong><span>หัวข้อค้นชื่อเรื่อง เนื้อหาค้น OCR และทั้งหมดค้นทั้งคู่ กดอ่าน OCR เพื่อคัดลอกข้อความ หรือเปิด PDF ต้นฉบับ</span></li></ol><div className="modal-warning"><ShieldCheck size={15} /><span>OCR อาจคลาดเคลื่อน และการรวม ZIP อาจถูก CORS ของเว็บต้นทางบล็อก โปรดตรวจสอบเอกสารฉบับทางการก่อนอ้างอิง</span></div><a className="dataset-link" href={`https://huggingface.co/datasets/${REPO}`} target="_blank" rel="noreferrer">ดูรายละเอียดชุดข้อมูล <ArrowUpRight size={14} /></a></section></div>}
+    {showHelp && <div className="modal-backdrop" onClick={() => setShowHelp(false)}><section className="help-modal" onClick={(e) => e.stopPropagation()}><button className="modal-close" onClick={() => setShowHelp(false)} aria-label="ปิด"><X size={17} /></button><div className="modal-kicker">คู่มือการค้นหา</div><h2>ค้นเอกสารอย่างไร</h2><ol><li><strong>เลือกปี พ.ศ.</strong><span>เลือกได้หลายปี ระบบอ่าน metadata และ OCR เฉพาะปีที่เลือก</span></li><li><strong>พิมพ์คำค้น</strong><span>แก้ไขหรือลบคำค้นได้ ใช้ ; คั่นกลุ่มคำค้นที่ต้องพบครบทุกกลุ่ม และใช้ | คั่นคำทางเลือกภายในกลุ่มเดียวกัน</span></li><li><strong>ดาวน์โหลดฐานไว้ในเครื่อง</strong><span>ดาวน์โหลดปีที่เลือกครั้งแรกได้ จากนั้นระบบอ่านข้อมูลจาก IndexedDB ในเบราว์เซอร์เมื่อค้นซ้ำ และล้างข้อมูลได้ทุกเมื่อ</span></li><li><strong>เลือกขอบเขตและอ่านเอกสาร</strong><span>หัวข้อค้นชื่อเรื่อง เนื้อหาค้น OCR และทั้งหมดค้นทั้งคู่ กดอ่าน OCR เพื่อคัดลอกข้อความ หรือเลือกดาวน์โหลด OCR/PDF ของผลลัพธ์เป็น ZIP</span></li></ol><div className="modal-warning"><ShieldCheck size={15} /><span>OCR อาจคลาดเคลื่อน หาก CORS บล็อก PDF ระบบจะลองหาไฟล์สำเนาในคลัง Hugging Face โปรดตรวจสอบเอกสารฉบับทางการก่อนอ้างอิง</span></div><a className="dataset-link" href={`https://huggingface.co/datasets/${REPO}`} target="_blank" rel="noreferrer">ดูรายละเอียดชุดข้อมูล <ArrowUpRight size={14} /></a></section></div>}
   </main>;
 }
 
